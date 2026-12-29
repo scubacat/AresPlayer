@@ -1,0 +1,277 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+let red = Color(red: 1, green: 0.145, blue: 0.095)
+
+final class Engine: ObservableObject {
+    let h: OpaquePointer
+    let slot = VideoSlot()
+    @Published var title = ""
+    @Published var error = ""
+    @Published var paused = false
+    @Published var position = 0.0
+    @Published var duration = 0.0
+    @Published var volume = 75.0
+    @Published var attachment = ""
+    @Published var external = false
+    @Published var output = ""
+    @Published var decoder = ""
+    var gpu: GPU?
+    var ended = false
+    var ready = false
+
+    init() {
+        h = mpv_create()!
+        for (key,value) in ["vo":"gpu-next","gpu-context":"macvk","hwdec":"no",
+                            "title":"AresPlayer Video Surface","keep-open":"yes","volume":"75","border":"no",
+                            "keepaspect-window":"no","auto-window-resize":"no",
+                            "window-dragging":"no","input-default-bindings":"no"] {
+            if mpv_set_option_string(h,key,value) < 0 { NSLog("mpv option: %@",key) }
+        }
+        precondition(mpv_initialize(h) >= 0)
+        for key in ["pause","time-pos","duration","current-vo","hwdec-current","eof-reached"] {
+            mpv_observe_property(h,0,key,MPV_FORMAT_STRING)
+        }
+        let timer = Timer(timeInterval: 1/60.0, repeats: true) { [weak self] _ in self?.tick() }
+        slot.report = { [weak self] value in self?.attachment = value }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+    deinit {
+        mpv_destroy(h)
+    }
+    func open(_ url: URL) {
+        gpu = nil
+        ended = false
+        output = ""
+        decoder = ""
+        title = url.lastPathComponent
+        error = ""
+        ready = false
+        position = 0
+        duration = 0
+        paused = false
+        if external {
+            output = ""
+            decoder = ""
+            ended = false
+            do {
+                let session = try GPU(url:url,volume:volume)
+                gpu = session
+                session.update = { [weak self] event in self?.sync(event) }
+                session.finished = { [weak self] status in
+                    self?.gpu = nil
+                    self?.title = ""
+                    self?.ready = false
+                    self?.duration = 0
+                    self?.position = 0
+                    if status != 0 { self?.fail() }
+                }
+                ready = true
+            } catch { fail() }
+            return
+        }
+        slot.active = true
+        set("volume",String(volume))
+        set("pause","no")
+        if loadMedia(h,url.path) < 0 { fail() }
+    }
+    func sync(_ event: [String:Any]) {
+        let value = event["data"]
+        switch event["name"] as? String {
+        case "pause": paused = value as? Bool ?? false
+        case "time-pos": position = value as? Double ?? 0
+        case "duration": duration = value as? Double ?? 0
+        case "volume": if let v = value as? Double { volume = v }
+        case "current-vo": output = value as? String ?? ""
+        case "hwdec-current": decoder = value as? String ?? ""
+        case "eof-reached": ended = value as? Bool ?? false
+        default: break
+        }
+    }
+    func stop() {
+        gpu = nil
+        slot.detach()
+        stopMedia(h)
+        title = ""
+        ready = false
+        position = 0
+        duration = 0
+    }
+    func fail() {
+        slot.detach()
+        ready = false
+        title = ""
+        error = "Не удалось открыть файл"
+    }
+    func choose() {
+        let panel = NSOpenPanel()
+        if panel.runModal() == .OK, let url = panel.url { open(url) }
+    }
+    func set(_ key: String, _ value: String) {
+        if let gpu { gpu.send(["set_property",key,value]); return }
+        writeProperty(h,key,value)
+    }
+    func toggle() {
+        guard ready else { choose(); return }
+        if let gpu {
+            if ended { seek(0); gpu.send(["set_property","pause",false]) }
+            else { gpu.send(["cycle","pause"]) }
+            return
+        }
+        if ended { seek(0); paused = true }
+        paused.toggle()
+        set("pause",paused ? "yes":"no")
+    }
+    func seek(_ value: Double) {
+        guard duration > 0 else { return }
+        position = min(duration,max(0,value))
+        if let gpu { gpu.send(["seek",position,"absolute+exact"]); return }
+        set("time-pos",String(position))
+    }
+    func tick() {
+        slot.attachIfNeeded()
+        while let event = mpv_wait_event(h,0), event.pointee.event_id != MPV_EVENT_NONE {
+            guard gpu == nil, slot.active else { continue }
+            switch event.pointee.event_id {
+            case MPV_EVENT_FILE_LOADED: ready = true
+            case MPV_EVENT_END_FILE: if endError(event) < 0 { fail() }
+            case MPV_EVENT_PROPERTY_CHANGE:
+                let prop = event.pointee.data.assumingMemoryBound(to:mpv_event_property.self).pointee
+                guard prop.format == MPV_FORMAT_STRING, let data = prop.data,
+                      let raw = data.load(as: UnsafePointer<CChar>?.self) else { continue }
+                let value = String(cString:raw)
+                switch String(cString:prop.name) {
+                case "pause": paused = value == "yes"
+                case "time-pos": position = Double(value) ?? 0
+                case "duration": duration = Double(value) ?? 0
+                case "current-vo": output = value
+                case "hwdec-current": decoder = value
+                case "eof-reached": ended = value == "yes"
+                default: break
+                }
+            default: break
+            }
+        }
+    }
+}
+
+@main struct Ares: App {
+    @StateObject var player = Engine()
+    var body: some Scene {
+        Window("AresPlayer", id:"main") {
+            Deck(p:player).preferredColorScheme(.dark).onDisappear { player.stop() }
+        }.windowStyle(.hiddenTitleBar).defaultSize(width:1024,height:650)
+    }
+}
+
+struct Deck: View {
+    @ObservedObject var p: Engine
+    @State var targeted = false
+    func time(_ seconds: Double) -> String {
+        let n = Int(max(0,seconds))
+        return String(format:"%02d:%02d:%02d",n/3600,n/60%60,n%60)
+    }
+    var welcome: some View {
+        ZStack {
+            RadialGradient(colors:[red.opacity(0.17),.black],center:.center,startRadius:0,endRadius:410)
+            Canvas { ctx,s in
+                let c = CGPoint(x:s.width/2,y:s.height/2-52)
+                for i in 0..<4 {
+                    let radius = CGFloat(96+i*9)
+                    var ring = Path()
+                    ring.addArc(center:c,radius:radius,startAngle:.degrees(0),endAngle:.degrees(360),clockwise:false)
+                    ctx.stroke(ring,with:.color(red.opacity(i == 1 ? 0.7:0.23)),style:StrokeStyle(lineWidth:1,dash:i == 3 ? [1,6]:[145,20]))
+                }
+                var mark = Path()
+                mark.move(to:CGPoint(x:c.x-60,y:c.y+45))
+                mark.addLines([CGPoint(x:c.x-60,y:c.y+45),CGPoint(x:c.x,y:c.y-60),CGPoint(x:c.x+60,y:c.y+45),CGPoint(x:c.x-20,y:c.y+45),CGPoint(x:c.x,y:c.y+10)])
+                ctx.stroke(mark,with:.color(red),lineWidth:5)
+            }.shadow(color:red,radius:9)
+            VStack(spacing:12) {
+                Button(action:p.choose) {
+                    Label("Открыть файл",systemImage:"folder").padding(.horizontal,22).padding(.vertical,10)
+                        .background(red.opacity(0.13)).border(red)
+                }
+                Text(p.error.isEmpty ? "или перетащите его сюда" : p.error).foregroundStyle(.secondary)
+            }.offset(y:120)
+        }
+    }
+    var body: some View {
+        VStack(spacing:0) {
+            HStack {
+                Text("ARES").tracking(5).fontWeight(.heavy).foregroundStyle(red)
+                Text(p.title.isEmpty ? "PLAYER" : p.title).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if p.title.isEmpty {
+                    Picker("Вывод", selection:$p.external) {
+                        Text("Отдельное окно").tag(true)
+                        Text("Ares · 03").tag(false)
+                    }.labelsHidden().frame(width:140)
+                } else {
+                    if !p.external {
+                        Text(p.attachment).font(.caption).foregroundStyle(red)
+                    }
+                    if !p.output.isEmpty {
+                        Text(p.output + (p.decoder.isEmpty ? "" : " · hwdec=" + p.decoder))
+                            .font(.system(size:11,design:.monospaced)).foregroundStyle(.secondary)
+                    }
+                    Button { p.stop() } label: { Image(systemName:"stop.fill") }.help("Остановить")
+                }
+                Button(action:p.choose) { Image(systemName:"folder") }.keyboardShortcut("o").help("Открыть файл")
+            }.padding(.horizontal,24).frame(height:52)
+            Group {
+                ZStack {
+                    Color.black
+                    GeometryReader { area in
+                        VideoSurface(slot:p.slot)
+                            .frame(width:area.size.width,height:area.size.height)
+                    }
+                    if p.title.isEmpty { welcome }
+                    else if p.gpu != nil {
+                        VStack(spacing:18) {
+                            Image(systemName:"play.rectangle").font(.system(size:54)).foregroundStyle(red)
+                            Text("Воспроизведение в окне mpv")
+                            Text("VO  " + (p.output.isEmpty ? "…" : p.output) + "     HWDEC  " + (p.decoder.isEmpty ? "…" : p.decoder))
+                                .font(.system(.body,design:.monospaced)).foregroundStyle(.secondary)
+                        }
+                    }
+                    else { Text(p.ready ? "♫" : "Загрузка…") }
+                }
+            }
+            VStack(spacing:10) {
+                HStack {
+                    Text(time(p.position))
+                    Slider(value:Binding(get:{p.position},set:p.seek),in:0...max(1,p.duration)).disabled(p.duration == 0)
+                    Text(time(p.duration))
+                }.font(.system(size:11,design:.monospaced))
+                ZStack {
+                    HStack(spacing:26) {
+                        Button { p.seek(p.position-10) } label:{ Image(systemName:"gobackward.10") }.keyboardShortcut(.leftArrow,modifiers:[])
+                        Button(action:p.toggle) {
+                            Image(systemName:p.paused || p.title.isEmpty ? "play.fill":"pause.fill")
+                                .frame(width:42,height:42).background(red,in:Circle()).foregroundStyle(.black)
+                        }.keyboardShortcut(.space,modifiers:[])
+                        Button { p.seek(p.position+10) } label:{ Image(systemName:"goforward.10") }.keyboardShortcut(.rightArrow,modifiers:[])
+                    }
+                    HStack {
+                        Image(systemName:"speaker.wave.2")
+                        Slider(value:$p.volume,in:0...100).frame(width:110).onChange(of:p.volume) { _, volume in p.set("volume",String(volume)) }
+                        Spacer()
+                        Button { if let gpu = p.gpu { gpu.send(["cycle","fullscreen"]) } else { p.slot.window?.toggleFullScreen(nil) } } label:{ Image(systemName:"arrow.up.left.and.arrow.down.right") }.keyboardShortcut("f",modifiers:[])
+                    }
+                }.font(.system(size:18))
+            }.padding(.horizontal,24).padding(.vertical,16)
+        }.background(Color(white:0.045)).tint(red).buttonStyle(.plain)
+        .frame(minWidth:680,minHeight:540)
+        .overlay(Rectangle().stroke(targeted ? red:.clear,lineWidth:3).allowsHitTesting(false))
+        .onDrop(of:[UTType.fileURL],isTargeted:$targeted) { items in
+            guard let item = items.first else { return false }
+            item.loadDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier) { data,_ in
+                if let data, let url = URL(dataRepresentation:data,relativeTo:nil) {
+                    DispatchQueue.main.async { p.open(url) }
+                }
+            }
+            return true
+        }
+    }
+}
