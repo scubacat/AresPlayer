@@ -3,6 +3,47 @@ import UniformTypeIdentifiers
 
 let red = Color(red: 1, green: 0.145, blue: 0.095)
 
+struct Track: Identifiable {
+    let id: Int
+    let type: String
+    let label: String
+    let selected: Bool
+
+    init?(_ row: [String:Any]) {
+        guard let id = row["id"] as? Int, let type = row["type"] as? String,
+              type == "audio" || type == "sub" else { return nil }
+        self.id = id
+        self.type = type
+        selected = row["selected"] as? Bool ?? false
+        let language = (row["lang"] as? String).map { code in
+            Locale(identifier:"ru").localizedString(forLanguageCode:code)?.capitalized ?? code
+        }
+        let details = [language, row["title"] as? String, row["codec"] as? String]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator:" · ")
+        label = "\(id). " + (details.isEmpty ? "Дорожка" : details)
+    }
+
+    static func decode(_ node: mpv_node) -> [Track] {
+        guard node.format == MPV_FORMAT_NODE_ARRAY, let list = node.u.list?.pointee else { return [] }
+        return (0..<Int(list.num)).compactMap { index in
+            let item = list.values[index]
+            guard item.format == MPV_FORMAT_NODE_MAP, let map = item.u.list?.pointee else { return nil }
+            var row: [String:Any] = [:]
+            for i in 0..<Int(map.num) {
+                let key = String(cString:map.keys[i]!)
+                let value = map.values[i]
+                switch value.format {
+                case MPV_FORMAT_STRING: row[key] = String(cString:value.u.string)
+                case MPV_FORMAT_INT64: row[key] = Int(value.u.int64)
+                case MPV_FORMAT_FLAG: row[key] = value.u.flag != 0
+                default: break
+                }
+            }
+            return Track(row)
+        }
+    }
+}
+
 final class Engine: ObservableObject {
     let h: OpaquePointer
     let slot = VideoSlot()
@@ -16,6 +57,7 @@ final class Engine: ObservableObject {
     @Published var external = false
     @Published var output = ""
     @Published var decoder = ""
+    @Published var tracks: [Track] = []
     var gpu: GPU?
     var ended = false
     var ready = false
@@ -32,6 +74,7 @@ final class Engine: ObservableObject {
         for key in ["pause","time-pos","duration","current-vo","hwdec-current","eof-reached"] {
             mpv_observe_property(h,0,key,MPV_FORMAT_STRING)
         }
+        mpv_observe_property(h,1,"track-list",MPV_FORMAT_NODE)
         let timer = Timer(timeInterval: 1/60.0, repeats: true) { [weak self] _ in self?.tick() }
         slot.report = { [weak self] value in self?.attachment = value }
         RunLoop.main.add(timer, forMode: .common)
@@ -44,6 +87,7 @@ final class Engine: ObservableObject {
         ended = false
         output = ""
         decoder = ""
+        tracks = []
         title = url.lastPathComponent
         error = ""
         ready = false
@@ -78,6 +122,7 @@ final class Engine: ObservableObject {
     func sync(_ event: [String:Any]) {
         let value = event["data"]
         switch event["name"] as? String {
+        case "track-list": tracks = (value as? [[String:Any]] ?? []).compactMap(Track.init)
         case "pause": paused = value as? Bool ?? false
         case "time-pos": position = value as? Double ?? 0
         case "duration": duration = value as? Double ?? 0
@@ -137,6 +182,10 @@ final class Engine: ObservableObject {
             case MPV_EVENT_END_FILE: if endError(event) < 0 { fail() }
             case MPV_EVENT_PROPERTY_CHANGE:
                 let prop = event.pointee.data.assumingMemoryBound(to:mpv_event_property.self).pointee
+                if prop.format == MPV_FORMAT_NODE, let data = prop.data {
+                    tracks = Track.decode(data.assumingMemoryBound(to:mpv_node.self).pointee)
+                    continue
+                }
                 guard prop.format == MPV_FORMAT_STRING, let data = prop.data,
                       let raw = data.load(as: UnsafePointer<CChar>?.self) else { continue }
                 let value = String(cString:raw)
@@ -177,6 +226,25 @@ struct Deck: View {
     func time(_ seconds: Double) -> String {
         let n = Int(max(0,seconds))
         return String(format:"%02d:%02d:%02d",n/3600,n/60%60,n%60)
+    }
+    func trackMenu(_ type: String, _ title: String, _ symbol: String) -> some View {
+        let options = p.tracks.filter { $0.type == type }
+        let current = options.first(where: { $0.selected })
+        return Menu {
+            Picker(title, selection:Binding(get: { current?.id ?? 0 }, set: { id in
+                p.set(type == "audio" ? "aid" : "sid", id == 0 ? "no" : String(id))
+            })) {
+                Text("Выкл.").tag(0)
+                ForEach(options) { track in Text(track.label).tag(track.id) }
+            }.pickerStyle(.inline)
+        } label: {
+            Image(systemName:symbol).frame(width:28,height:30)
+                .foregroundStyle(type == "sub" && current != nil ? red : Color.primary)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .disabled(!p.ready || options.isEmpty)
+        .accessibilityLabel(title)
+        .help(title + " — " + (!p.ready || options.isEmpty ? "нет дорожек" : current?.label ?? "Выкл."))
     }
     var welcome: some View {
         ZStack {
@@ -264,6 +332,8 @@ struct Deck: View {
                         Image(systemName:"speaker.wave.2")
                         Slider(value:$p.volume,in:0...100).frame(width:110).onChange(of:p.volume) { _, volume in p.set("volume",String(volume)) }
                         Spacer()
+                        trackMenu("audio", "Звуковая дорожка", "waveform")
+                        trackMenu("sub", "Субтитры", "captions.bubble")
                         Button { if let gpu = p.gpu { gpu.send(["cycle","fullscreen"]) } else { p.slot.window?.toggleFullScreen(nil) } } label:{ Image(systemName:"arrow.up.left.and.arrow.down.right") }.keyboardShortcut("f",modifiers:[])
                     }
                 }.font(.system(size:18))

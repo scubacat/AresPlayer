@@ -32,7 +32,7 @@ final class GPU {
             if data.isEmpty { handle.readabilityHandler = nil; return }
             DispatchQueue.main.async { [weak self] in self?.receive(data) }
         }
-        for (index,key) in ["pause","time-pos","duration","volume","current-vo","hwdec-current","eof-reached"].enumerated() {
+        for (index,key) in ["pause","time-pos","duration","volume","current-vo","hwdec-current","eof-reached","track-list"].enumerated() {
             send(["observe_property",index,key])
         }
     }
