@@ -159,7 +159,14 @@ final class Engine: ObservableObject {
     @StateObject var player = Engine()
     var body: some Scene {
         Window("AresPlayer", id:"main") {
-            Deck(p:player).preferredColorScheme(.dark).onDisappear { player.stop() }
+            Deck(p:player).preferredColorScheme(.dark)
+                .onAppear {
+                    if let url = Bundle.main.url(forResource: "Ares", withExtension: "icns"),
+                       let icon = NSImage(contentsOf: url) {
+                        NSApp.applicationIconImage = icon
+                    }
+                }
+                .onDisappear { player.stop() }
         }.windowStyle(.hiddenTitleBar).defaultSize(width:1024,height:650)
     }
 }
