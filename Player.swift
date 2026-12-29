@@ -178,6 +178,9 @@ final class Engine: ObservableObject {
         while let event = mpv_wait_event(h,0), event.pointee.event_id != MPV_EVENT_NONE {
             guard gpu == nil, slot.active else { continue }
             switch event.pointee.event_id {
+            case MPV_EVENT_VIDEO_RECONFIG:
+                // The macOS video backend can replace the app icon when creating its window.
+                restorePlayerIcon()
             case MPV_EVENT_FILE_LOADED: ready = true
             case MPV_EVENT_END_FILE: if endError(event) < 0 { fail() }
             case MPV_EVENT_PROPERTY_CHANGE:
@@ -204,17 +207,19 @@ final class Engine: ObservableObject {
     }
 }
 
+private func restorePlayerIcon() {
+    if let url = Bundle.main.url(forResource: "Ares", withExtension: "icns"),
+       let icon = NSImage(contentsOf: url) {
+        NSApp.applicationIconImage = icon
+    }
+}
+
 @main struct Ares: App {
     @StateObject var player = Engine()
     var body: some Scene {
         Window("AresPlayer", id:"main") {
             Deck(p:player).preferredColorScheme(.dark)
-                .onAppear {
-                    if let url = Bundle.main.url(forResource: "Ares", withExtension: "icns"),
-                       let icon = NSImage(contentsOf: url) {
-                        NSApp.applicationIconImage = icon
-                    }
-                }
+                .onAppear { restorePlayerIcon() }
                 .onDisappear { player.stop() }
         }.windowStyle(.hiddenTitleBar).defaultSize(width:1024,height:650)
     }
