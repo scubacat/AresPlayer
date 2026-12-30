@@ -13,6 +13,35 @@ cat > "$app/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>local.ares.player</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleName</key><string>AresPlayer</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleDocumentTypes</key>
+<array><dict>
+    <key>CFBundleTypeName</key><string>Video</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+    <key>LSItemContentTypes</key>
+    <array>
+        <string>public.mpeg-4</string>
+        <string>org.matroska.mkv</string>
+        <string>public.avi</string>
+        <string>com.apple.quicktime-movie</string>
+        <string>org.webmproject.webm</string>
+        <string>com.apple.m4v-video</string>
+        <string>com.adobe.flash.video</string>
+        <string>public.mpeg</string>
+        <string>public.mpeg-2-transport-stream</string>
+    </array>
+</dict></array>
+<key>UTImportedTypeDeclarations</key>
+<array><dict>
+    <key>UTTypeIdentifier</key><string>org.matroska.mkv</string>
+    <key>UTTypeDescription</key><string>Matroska Video</string>
+    <key>UTTypeConformsTo</key><array><string>public.movie</string></array>
+    <key>UTTypeTagSpecification</key><dict>
+        <key>public.filename-extension</key><array><string>mkv</string></array>
+        <key>public.mime-type</key><string>video/x-matroska</string>
+    </dict>
+</dict></array>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

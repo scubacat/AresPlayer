@@ -345,6 +345,10 @@ private func restorePlayerIcon() {
         Window("AresPlayer", id:"main") {
             Deck(p:player).preferredColorScheme(.dark)
                 .onAppear { restorePlayerIcon() }
+                .onOpenURL { url in
+                    guard url.isFileURL else { return }
+                    player.open(url)
+                }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     player.saveProgress()
                 }
