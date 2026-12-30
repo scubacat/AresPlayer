@@ -61,8 +61,17 @@ final class Engine: ObservableObject {
     @Published var output = ""
     @Published var decoder = ""
     @Published var tracks: [Track] = []
+    @Published private(set) var resumedAt: Double?
+    private let history = PlaybackHistory()
+    private var mediaID: String?
+    private var savedPosition: Double?
+    private var nextSave = 0.0
+    private var noticeUntil = 0.0
+    private var receivedTime = false
     var gpu: GPU?
-    var ended = false
+    var ended = false {
+        didSet { if ended && !oldValue { saveProgress() } }
+    }
     private var closeMonitor: Any?
     var ready = false
 
@@ -100,7 +109,59 @@ final class Engine: ObservableObject {
         if let closeMonitor { NSEvent.removeMonitor(closeMonitor) }
         mpv_destroy(h)
     }
+    func saveProgress() {
+        guard let id = mediaID, receivedTime, duration > 0 else { return }
+        // Closing immediately after resuming must not rewind the bookmark again.
+        if let savedPosition, position < savedPosition, !ended { return }
+        savedPosition = nil
+        history.save(id, position: position, duration: duration, ended: ended)
+    }
+
+    private func finishProgress() {
+        saveProgress()
+        mediaID = nil
+        savedPosition = nil
+        resumedAt = nil
+        receivedTime = false
+    }
+
+    func confirmClearHistory() {
+        let prompt = NSAlert()
+        prompt.messageText = "Очистить историю просмотра?"
+        prompt.informativeText = "Все сохранённые позиции будут удалены. Для текущего видео позиция начнёт сохраняться заново."
+        prompt.addButton(withTitle: "Очистить")
+        prompt.addButton(withTitle: "Отмена")
+        if prompt.runModal() == .alertFirstButtonReturn { clearHistory() }
+    }
+
+    func clearHistory() {
+        history.clear()
+        savedPosition = nil
+        resumedAt = nil
+    }
+
+    private func receiveTime(_ seconds: Double) {
+        guard seconds.isFinite, seconds >= 0 else { return }
+        position = seconds
+        guard mediaID != nil, duration > 0, ready else { return }
+        if !receivedTime, let savedPosition {
+            resumedAt = savedPosition - 3
+            noticeUntil = ProcessInfo.processInfo.systemUptime + 8
+        }
+        receivedTime = true
+    }
+
+    func startOver() {
+        seek(0)
+        saveProgress()
+    }
+
     func open(_ url: URL) {
+        finishProgress()
+        mediaID = PlaybackHistory.identity(url)
+        savedPosition = mediaID.flatMap(history.position)
+        let start = max(0, (savedPosition ?? 0) - 3)
+        nextSave = ProcessInfo.processInfo.systemUptime + 10
         playbackLog.notice("Opening media, external window: \(self.external)")
         gpu = nil
         ended = false
@@ -114,15 +175,13 @@ final class Engine: ObservableObject {
         duration = 0
         paused = false
         if external {
-            output = ""
-            decoder = ""
-            ended = false
             do {
-                let session = try GPU(url:url,volume:volume)
+                let session = try GPU(url:url,volume:volume,start:start)
                 gpu = session
                 session.update = { [weak self] event in self?.sync(event) }
                 session.finished = { [weak self] status in
                     playbackLog.notice("External mpv exited: \(status)")
+                    self?.finishProgress()
                     self?.gpu = nil
                     self?.title = ""
                     self?.ready = false
@@ -143,7 +202,7 @@ final class Engine: ObservableObject {
         set("force-window","yes")
         set("volume",String(volume))
         set("pause","no")
-        let result = loadMedia(h,url.path)
+        let result = loadMedia(h,url.path,"start=\(start)")
         if result < 0 {
             playbackLog.error("loadfile rejected: \(result)")
             fail()
@@ -161,8 +220,8 @@ final class Engine: ObservableObject {
         switch event["name"] as? String {
         case "track-list": tracks = (value as? [[String:Any]] ?? []).compactMap(Track.init)
         case "pause": paused = value as? Bool ?? false
-        case "time-pos": position = value as? Double ?? 0
-        case "duration": duration = value as? Double ?? 0
+        case "time-pos": if let seconds = value as? Double { receiveTime(seconds) }
+        case "duration": if let seconds = value as? Double { duration = seconds }
         case "volume": if let v = value as? Double { volume = v }
         case "current-vo": output = value as? String ?? ""
         case "hwdec-current": decoder = value as? String ?? ""
@@ -171,6 +230,7 @@ final class Engine: ObservableObject {
         }
     }
     func closeFile() {
+        finishProgress()
         if !title.isEmpty { playbackLog.notice("Closing media") }
         gpu?.send(["quit"])
         tracks = []
@@ -187,6 +247,7 @@ final class Engine: ObservableObject {
         duration = 0
     }
     func fail() {
+        finishProgress()
         slot.hideVideo()
         ready = false
         title = ""
@@ -213,11 +274,19 @@ final class Engine: ObservableObject {
     }
     func seek(_ value: Double) {
         guard duration > 0 else { return }
+        savedPosition = nil
+        resumedAt = nil
         position = min(duration,max(0,value))
         if let gpu { gpu.send(["seek",position,"absolute+exact"]); return }
         set("time-pos",String(position))
     }
     func tick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if resumedAt != nil && now >= noticeUntil { resumedAt = nil }
+        if mediaID != nil && now >= nextSave {
+            saveProgress()
+            nextSave = now + 10
+        }
         slot.attachIfNeeded()
         while let event = mpv_wait_event(h,0), event.pointee.event_id != MPV_EVENT_NONE {
             guard gpu == nil, slot.active else { continue }
@@ -250,7 +319,7 @@ final class Engine: ObservableObject {
                 let value = String(cString:raw)
                 switch String(cString:prop.name) {
                 case "pause": paused = value == "yes"
-                case "time-pos": position = Double(value) ?? 0
+                case "time-pos": if let seconds = Double(value) { receiveTime(seconds) }
                 case "duration": duration = Double(value) ?? 0
                 case "current-vo": output = value
                 case "hwdec-current": decoder = value
@@ -276,9 +345,15 @@ private func restorePlayerIcon() {
         Window("AresPlayer", id:"main") {
             Deck(p:player).preferredColorScheme(.dark)
                 .onAppear { restorePlayerIcon() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    player.saveProgress()
+                }
                 .onDisappear { player.closeFile() }
         }.windowStyle(.hiddenTitleBar).defaultSize(width:1024,height:650)
         .commands {
+            CommandGroup(after: .newItem) {
+                Button("Очистить историю просмотра…") { player.confirmClearHistory() }
+            }
             CommandGroup(before: .newItem) {
                 if !player.title.isEmpty {
                     Button("Закрыть файл", action: player.closeFile)
@@ -352,10 +427,13 @@ struct Deck: View {
                         Text("Ares · 03").tag(false)
                     }.labelsHidden().frame(width:140)
                 } else {
-                    if !p.external {
+                    if let start = p.resumedAt {
+                        Text("С " + time(start)).font(.caption.monospacedDigit())
+                        Button("С начала", action:p.startOver).foregroundStyle(red)
+                    } else if !p.external {
                         Text(p.attachment).font(.caption).foregroundStyle(red)
                     }
-                    if !p.output.isEmpty {
+                    if p.resumedAt == nil && !p.output.isEmpty {
                         Text(p.output + (p.decoder.isEmpty ? "" : " · hwdec=" + p.decoder))
                             .font(.system(size:11,design:.monospaced)).foregroundStyle(.secondary)
                     }

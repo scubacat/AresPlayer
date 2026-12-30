@@ -5,7 +5,7 @@ prefix="$(brew --prefix)"
 app=.build/AresPlayer.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources"
 cp Ares.icns "$app/Resources/"
-swiftc -target arm64-apple-macosx27.0 -parse-as-library -O -module-cache-path "$PWD/.build/cache" -I "$prefix/include" -L "$prefix/lib" -lmpv -import-objc-header engine.h GPU.swift Video.swift Player.swift -o "$app/MacOS/AresPlayer"
+swiftc -target arm64-apple-macosx27.0 -parse-as-library -O -module-cache-path "$PWD/.build/cache" -I "$prefix/include" -L "$prefix/lib" -lmpv -import-objc-header engine.h PlaybackHistory.swift GPU.swift Video.swift Player.swift -o "$app/MacOS/AresPlayer"
 cat > "$app/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleIconFile</key><string>Ares.icns</string>

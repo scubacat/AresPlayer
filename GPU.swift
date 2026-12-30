@@ -9,7 +9,7 @@ final class GPU {
     var update: (([String:Any]) -> Void)?
     var finished: ((Int32) -> Void)?
 
-    init(url: URL, volume: Double) throws {
+    init(url: URL, volume: Double, start: Double) throws {
         var sockets = [Int32](repeating: -1, count: 2)
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else {
             throw POSIXError(.EIO)
@@ -22,7 +22,7 @@ final class GPU {
         process.standardInput = child
         process.executableURL = URL(fileURLWithPath:"/opt/homebrew/bin/mpv")
         process.arguments = ["--no-config","--vo=gpu-next","--hwdec=no","--keep-open=yes",
-                             "--volume=\(volume)","--input-ipc-client=fd://0","--",url.path]
+                             "--start=\(start)","--volume=\(volume)","--input-ipc-client=fd://0","--",url.path]
         process.terminationHandler = { [weak self] task in
             let status = task.terminationStatus
             DispatchQueue.main.async { [weak self] in self?.finished?(status) }

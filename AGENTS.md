@@ -17,10 +17,12 @@
 ```sh
 ./build.sh
 codesign --verify --strict .build/AresPlayer.app
+swiftc -module-cache-path .build/cache PlaybackHistory.swift Tests/PlaybackHistoryTests.swift -o .build/HistoryTests
+.build/HistoryTests
 git diff --check
 ```
 
-Автоматических тестов в репозитории пока нет. Для ручной проверки открой именно свежую сборку через `open -n .build/AresPlayer.app`. Установленная копия в /Applications при сборке не обновляется.
+Тест истории проверяет идентификацию файлов, пороги сохранения и очистку в изолированном UserDefaults. Для ручной проверки открой именно свежую сборку через `open -n .build/AresPlayer.app`. Установленная копия в /Applications при сборке не обновляется.
 
 1. В каждом режиме открой видео с двумя звуковыми дорожками и субтитрами. Проверь паузу, перемотку, громкость и выход из полноэкранного режима.
 2. Смени озвучку, включи и отключи субтитры. Сверь отметки в меню с тем, что слышно и видно.
