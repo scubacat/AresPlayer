@@ -45,4 +45,15 @@ cat > "$app/Info.plist" <<PLIST
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force -s - .build/AresPlayer.app
+# Keep the signing identity local to the developer's environment.
+identity="${ARES_SIGN_IDENTITY:-}"
+if [[ -z "$identity" && -f .signing-identity ]]; then
+    identity="$(cat .signing-identity)"
+    [[ -n "$identity" ]] || { echo "Empty .signing-identity" >&2; exit 1; }
+fi
+identity="${identity:--}"
+if [[ "$identity" == "-" ]]; then
+    echo "AresPlayer: using ad hoc signing" >&2
+fi
+codesign --force --sign "$identity" .build/AresPlayer.app
+codesign --verify --strict .build/AresPlayer.app
