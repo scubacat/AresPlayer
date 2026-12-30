@@ -72,13 +72,9 @@ final class VideoSlot: NSView {
         super.layout()
         align()
     }
-    func detach() {
+    func hideVideo() {
         active = false
-        if let child = video {
-            child.parent?.removeChildWindow(child)
-            child.orderOut(nil)
-        }
-        video = nil
+        video?.orderOut(nil)
         status("")
     }
 }

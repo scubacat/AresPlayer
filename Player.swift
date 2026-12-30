@@ -60,6 +60,7 @@ final class Engine: ObservableObject {
     @Published var tracks: [Track] = []
     var gpu: GPU?
     var ended = false
+    private var closeMonitor: Any?
     var ready = false
 
     init() {
@@ -76,10 +77,21 @@ final class Engine: ObservableObject {
         }
         mpv_observe_property(h,1,"track-list",MPV_FORMAT_NODE)
         let timer = Timer(timeInterval: 1/60.0, repeats: true) { [weak self] _ in self?.tick() }
+        // Handle Command-W before the system Close Window command.
+        closeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, !self.title.isEmpty,
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  event.charactersIgnoringModifiers == "w",
+                  let window = self.slot.window, window.attachedSheet == nil,
+                  event.window === window || event.window?.parent === window || window.isKeyWindow || self.slot.video?.isKeyWindow == true else { return event }
+            if !event.isARepeat { self.closeFile() }
+            return nil
+        }
         slot.report = { [weak self] value in self?.attachment = value }
         RunLoop.main.add(timer, forMode: .common)
     }
     deinit {
+        if let closeMonitor { NSEvent.removeMonitor(closeMonitor) }
         mpv_destroy(h)
     }
     func open(_ url: URL) {
@@ -114,7 +126,10 @@ final class Engine: ObservableObject {
             } catch { fail() }
             return
         }
+        // Reuse the hidden mpv surface so delayed window teardown cannot close the player.
+        slot.video?.orderFront(nil)
         slot.active = true
+        set("force-window","yes")
         set("volume",String(volume))
         set("pause","no")
         if loadMedia(h,url.path) < 0 { fail() }
@@ -133,9 +148,15 @@ final class Engine: ObservableObject {
         default: break
         }
     }
-    func stop() {
+    func closeFile() {
+        gpu?.send(["quit"])
+        tracks = []
+        paused = false
+        ended = false
+        output = ""
+        decoder = ""
         gpu = nil
-        slot.detach()
+        slot.hideVideo()
         stopMedia(h)
         title = ""
         ready = false
@@ -143,7 +164,7 @@ final class Engine: ObservableObject {
         duration = 0
     }
     func fail() {
-        slot.detach()
+        slot.hideVideo()
         ready = false
         title = ""
         error = "Не удалось открыть файл"
@@ -220,8 +241,16 @@ private func restorePlayerIcon() {
         Window("AresPlayer", id:"main") {
             Deck(p:player).preferredColorScheme(.dark)
                 .onAppear { restorePlayerIcon() }
-                .onDisappear { player.stop() }
+                .onDisappear { player.closeFile() }
         }.windowStyle(.hiddenTitleBar).defaultSize(width:1024,height:650)
+        .commands {
+            CommandGroup(before: .newItem) {
+                if !player.title.isEmpty {
+                    Button("Закрыть файл", action: player.closeFile)
+                        .keyboardShortcut("w", modifiers: .command)
+                }
+            }
+        }
     }
 }
 
@@ -295,7 +324,9 @@ struct Deck: View {
                         Text(p.output + (p.decoder.isEmpty ? "" : " · hwdec=" + p.decoder))
                             .font(.system(size:11,design:.monospaced)).foregroundStyle(.secondary)
                     }
-                    Button { p.stop() } label: { Image(systemName:"stop.fill") }.help("Остановить")
+                    Button(action:p.closeFile) {
+                        Label("Закрыть файл", systemImage:"xmark.circle").labelStyle(.iconOnly)
+                    }.help("Закрыть файл (⌘W)")
                 }
                 Button(action:p.choose) { Image(systemName:"folder") }.keyboardShortcut("o").help("Открыть файл")
             }.padding(.horizontal,24).frame(height:52)
