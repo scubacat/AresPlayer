@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 // mpv owns its Metal window. A private socket carries commands and property updates.
 final class GPU {
@@ -42,14 +43,20 @@ final class GPU {
             let line = buffer[..<end]
             buffer.removeSubrange(...end)
             if let event = try? JSONSerialization.jsonObject(with:line) as? [String:Any] {
+                if let error = event["error"] as? String, error != "success" {
+                    playbackLog.error("External mpv command failed")
+                }
                 update?(event)
+            } else {
+                playbackLog.error("Invalid JSON from mpv")
             }
         }
     }
     func send(_ args: [Any]) {
         guard var data = try? JSONSerialization.data(withJSONObject:["command":args]) else { return }
         data.append(10)
-        try? channel.write(contentsOf:data)
+        do { try channel.write(contentsOf:data) }
+        catch { playbackLog.error("Could not send command to mpv") }
     }
     deinit {
         channel.readabilityHandler = nil

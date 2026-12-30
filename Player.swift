@@ -1,5 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import OSLog
+
+let playbackLog = Logger(subsystem: "local.ares.player", category: "playback")
 
 let red = Color(red: 1, green: 0.145, blue: 0.095)
 
@@ -69,7 +72,7 @@ final class Engine: ObservableObject {
                             "title":"AresPlayer Video Surface","keep-open":"yes","volume":"75","border":"no",
                             "keepaspect-window":"no","auto-window-resize":"no",
                             "window-dragging":"no","input-default-bindings":"no"] {
-            if mpv_set_option_string(h,key,value) < 0 { NSLog("mpv option: %@",key) }
+            if mpv_set_option_string(h,key,value) < 0 { playbackLog.error("Rejected mpv option: \(key, privacy: .public)") }
         }
         precondition(mpv_initialize(h) >= 0)
         for key in ["pause","time-pos","duration","current-vo","hwdec-current","eof-reached"] {
@@ -87,7 +90,10 @@ final class Engine: ObservableObject {
             if !event.isARepeat { self.closeFile() }
             return nil
         }
-        slot.report = { [weak self] value in self?.attachment = value }
+        slot.report = { [weak self] value in
+            self?.attachment = value
+            playbackLog.notice("Video window: \(value, privacy: .public)")
+        }
         RunLoop.main.add(timer, forMode: .common)
     }
     deinit {
@@ -95,6 +101,7 @@ final class Engine: ObservableObject {
         mpv_destroy(h)
     }
     func open(_ url: URL) {
+        playbackLog.notice("Opening media, external window: \(self.external)")
         gpu = nil
         ended = false
         output = ""
@@ -115,6 +122,7 @@ final class Engine: ObservableObject {
                 gpu = session
                 session.update = { [weak self] event in self?.sync(event) }
                 session.finished = { [weak self] status in
+                    playbackLog.notice("External mpv exited: \(status)")
                     self?.gpu = nil
                     self?.title = ""
                     self?.ready = false
@@ -123,7 +131,10 @@ final class Engine: ObservableObject {
                     if status != 0 { self?.fail() }
                 }
                 ready = true
-            } catch { fail() }
+            } catch {
+                playbackLog.error("Could not start mpv: \((error as NSError).code)")
+                fail()
+            }
             return
         }
         // Reuse the hidden mpv surface so delayed window teardown cannot close the player.
@@ -132,9 +143,20 @@ final class Engine: ObservableObject {
         set("force-window","yes")
         set("volume",String(volume))
         set("pause","no")
-        if loadMedia(h,url.path) < 0 { fail() }
+        let result = loadMedia(h,url.path)
+        if result < 0 {
+            playbackLog.error("loadfile rejected: \(result)")
+            fail()
+        }
     }
     func sync(_ event: [String:Any]) {
+        switch event["event"] as? String {
+        case "file-loaded": playbackLog.notice("External media loaded")
+        case "video-reconfig": playbackLog.notice("External video reconfigured")
+        case "end-file":
+            if event["reason"] as? String == "error" { playbackLog.error("External playback failed") }
+        default: break
+        }
         let value = event["data"]
         switch event["name"] as? String {
         case "track-list": tracks = (value as? [[String:Any]] ?? []).compactMap(Track.init)
@@ -149,6 +171,7 @@ final class Engine: ObservableObject {
         }
     }
     func closeFile() {
+        if !title.isEmpty { playbackLog.notice("Closing media") }
         gpu?.send(["quit"])
         tracks = []
         paused = false
@@ -199,11 +222,23 @@ final class Engine: ObservableObject {
         while let event = mpv_wait_event(h,0), event.pointee.event_id != MPV_EVENT_NONE {
             guard gpu == nil, slot.active else { continue }
             switch event.pointee.event_id {
+            case MPV_EVENT_COMMAND_REPLY, MPV_EVENT_SET_PROPERTY_REPLY:
+                if event.pointee.error < 0 {
+                    playbackLog.error("mpv command or property failed: \(event.pointee.error)")
+                }
             case MPV_EVENT_VIDEO_RECONFIG:
+                playbackLog.notice("Embedded video reconfigured")
                 // The macOS video backend can replace the app icon when creating its window.
                 restorePlayerIcon()
-            case MPV_EVENT_FILE_LOADED: ready = true
-            case MPV_EVENT_END_FILE: if endError(event) < 0 { fail() }
+            case MPV_EVENT_FILE_LOADED:
+                playbackLog.notice("Embedded media loaded")
+                ready = true
+            case MPV_EVENT_END_FILE:
+                let code = endError(event)
+                if code < 0 {
+                    playbackLog.error("Embedded playback failed: \(code)")
+                    fail()
+                }
             case MPV_EVENT_PROPERTY_CHANGE:
                 let prop = event.pointee.data.assumingMemoryBound(to:mpv_event_property.self).pointee
                 if prop.format == MPV_FORMAT_NODE, let data = prop.data {
